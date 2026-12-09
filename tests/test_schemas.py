@@ -314,18 +314,19 @@ class TestConsensusReport:
 
 
 class TestSettings:
-    def test_settings_loads_env_overrides_and_parses_key_list(
+    def test_settings_loads_env_overrides(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LLM_PROVIDER", "ollama")
         monkeypatch.setenv("OLLAMA_MODEL", "llama3.1:8b")
-        monkeypatch.setenv("GEMINI_API_KEY", "key-one, key-two , ,key-three")
+        monkeypatch.setenv("GEMINI_API_KEY", "single-gemini-key")
         monkeypatch.setenv("DEFAULT_CONTENTIOUSNESS", "75")
 
         settings = Settings(_env_file=None)
         assert settings.llm_provider == "ollama"
         assert settings.ollama_model == "llama3.1:8b"
-        assert settings.gemini_api_keys == ["key-one", "key-two", "key-three"]
+        assert settings.gemini_api_key.get_secret_value() == "single-gemini-key"
+        assert not hasattr(settings, "gemini_api_keys")
         assert settings.default_contentiousness == 75
 
     def test_settings_rejects_invalid_provider_and_contentiousness(

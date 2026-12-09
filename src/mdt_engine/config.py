@@ -41,12 +41,6 @@ class Settings(BaseSettings):
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
-    @property
-    def gemini_api_keys(self) -> list[str]:
-        """Return non-empty Gemini API keys, supporting comma-separated rotation lists."""
-        raw = self.gemini_api_key.get_secret_value()
-        return [key.strip() for key in raw.split(",") if key.strip()]
-
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
