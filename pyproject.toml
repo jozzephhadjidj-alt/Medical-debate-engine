@@ -1,0 +1,17 @@
+[project]
+name = "debate-engine-refined"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "youcef", email = "youcef@youcef.youcef" }
+]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+debate-engine-refined = "debate_engine_refined:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
