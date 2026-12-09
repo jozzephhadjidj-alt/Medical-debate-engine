@@ -210,3 +210,34 @@ class ConsensusReport(_MdtBaseModel):
         default_factory=list,
         description="Residual diagnostic tensions between Occam and Hickam perspectives.",
     )
+
+
+class RetrievedChunk(_MdtBaseModel):
+    """Single medical literature chunk returned from the persistent vector store."""
+
+    source_id: str = Field(
+        ...,
+        min_length=1,
+        description="Stable identifier for the retrieved document or chunk.",
+    )
+    title: str = Field(
+        ...,
+        min_length=1,
+        description="Clinical topic or document title for citation headers.",
+    )
+    source: str = Field(
+        ...,
+        min_length=1,
+        description="Corpus or source attribution for the chunk.",
+    )
+    content: str = Field(
+        ...,
+        min_length=1,
+        description="Retrieved clinical passage text.",
+    )
+    score: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        description="Normalized cosine similarity score in [0.0, 1.0].",
+    )

@@ -15,6 +15,7 @@ from mdt_engine import (
     DoctorTurn,
     InitialDifferential,
     PrioritizedDiagnosis,
+    RetrievedChunk,
     Settings,
 )
 
@@ -310,6 +311,41 @@ class TestConsensusReport:
                 executive_summary="Summary",
                 prioritized_differential=[],
                 recommended_immediate_action="Start antibiotics.",
+            )
+
+
+class TestRetrievedChunk:
+    def test_valid_chunk_and_json_round_trip(self) -> None:
+        chunk = RetrievedChunk(
+            source_id="  medquad-00001#chunk-0  ",
+            title="  Bacterial Meningitis Symptoms  ",
+            source="MedQuAD (symptoms)",
+            content="Fever, neck stiffness, and photophobia suggest meningeal irritation.",
+            score=0.875,
+        )
+        assert chunk.source_id == "medquad-00001#chunk-0"
+        assert chunk.title == "Bacterial Meningitis Symptoms"
+        assert RetrievedChunk.model_validate_json(chunk.model_dump_json()) == chunk
+
+    @pytest.mark.parametrize("bad_score", [-0.01, 1.01])
+    def test_rejects_out_of_range_scores_and_extra_fields(self, bad_score: float) -> None:
+        with pytest.raises(ValidationError):
+            RetrievedChunk(
+                source_id="doc-1",
+                title="Title",
+                source="MedQuAD",
+                content="Content",
+                score=bad_score,
+            )
+
+        with pytest.raises(ValidationError):
+            RetrievedChunk(
+                source_id="doc-1",
+                title="Title",
+                source="MedQuAD",
+                content="Content",
+                score=0.5,
+                extra_field="forbidden",
             )
 
 

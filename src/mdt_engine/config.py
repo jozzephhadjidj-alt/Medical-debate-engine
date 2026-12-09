@@ -31,8 +31,9 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "llama3.1:8b"
 
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
     chroma_persist_dir: Path = Path("data/chroma_db")
+    chroma_collection_name: str = "medical_knowledge_base"
 
     default_contentiousness: int = Field(default=90, ge=0, le=100)
 
