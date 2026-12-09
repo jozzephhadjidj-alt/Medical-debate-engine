@@ -1,17 +1,45 @@
 [project]
 name = "debate-engine-refined"
 version = "0.1.0"
-description = "Add your description here"
+description = "Modular Multidisciplinary Team (MDT) medical debate engine with structured outputs and CRIT scoring"
 readme = "README.md"
 authors = [
     { name = "youcef", email = "youcef@youcef.youcef" }
 ]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "openai>=1.0.0",
+    "tenacity>=8.0.0",
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
+    "chromadb>=0.5.0",
+    "sentence-transformers>=3.0.0",
+    "datasets>=2.0.0",
+    "streamlit>=1.35.0",
+]
 
-[project.scripts]
-debate-engine-refined = "debate_engine_refined:main"
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "mdt_engine"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
