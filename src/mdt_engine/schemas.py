@@ -241,3 +241,113 @@ class RetrievedChunk(_MdtBaseModel):
         le=1.0,
         description="Normalized cosine similarity score in [0.0, 1.0].",
     )
+
+
+HitlAction = Literal["continue", "steer", "inject_evidence", "force_consensus"]
+DirectiveAction = Literal["steer", "inject_evidence"]
+DiscussionRole = Literal[
+    "Moderator",
+    "Dr. Primary",
+    "Dr. Alternative",
+    "Attending",
+    "CRIT Evaluator",
+    "MDT Consensus",
+]
+DiscussionEntryType = Literal[
+    "case_presentation",
+    "initial_differential",
+    "doctor_turn",
+    "crit_evaluation",
+    "attending_directive",
+    "consensus_report",
+]
+
+
+class RoundEvaluation(_MdtBaseModel):
+    """Structured CRIT evaluation for both doctors in a single debate round."""
+
+    round_number: int = Field(
+        ...,
+        ge=0,
+        description="Zero-indexed debate round number that was evaluated.",
+    )
+    primary_crit: CritBreakdown = Field(
+        ...,
+        description="Full CRIT breakdown for Dr. Primary's turn.",
+    )
+    alternative_crit: CritBreakdown = Field(
+        ...,
+        description="Full CRIT breakdown for Dr. Alternative's turn.",
+    )
+    debate_balance_ratio: float = Field(
+        ...,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "Relative debate balance score on a 0-10 scale favoring Dr. Primary (>5) "
+            "or Dr. Alternative (<5), with 5.0 indicating parity."
+        ),
+    )
+
+
+class DiscussionEntry(_MdtBaseModel):
+    """Structured transcript event for direct UI rendering without regex parsing."""
+
+    role: DiscussionRole = Field(
+        ...,
+        description="Participant or system role emitting this transcript entry.",
+    )
+    entry_type: DiscussionEntryType = Field(
+        ...,
+        description="Typed event discriminant identifying which payload field is active.",
+    )
+    round_number: int = Field(
+        default=0,
+        ge=0,
+        description="Debate round associated with this entry.",
+    )
+    message: str = Field(
+        default="",
+        description="Plain-text note, case presentation, or Attending directive text.",
+    )
+    initial_differential: InitialDifferential | None = Field(
+        default=None,
+        description="Phase 0 differential payload when entry_type='initial_differential'.",
+    )
+    doctor_turn: DoctorTurn | None = Field(
+        default=None,
+        description="Structured debate turn payload when entry_type='doctor_turn'.",
+    )
+    round_evaluation: RoundEvaluation | None = Field(
+        default=None,
+        description="Structured dual-doctor CRIT payload when entry_type='crit_evaluation'.",
+    )
+    consensus_report: ConsensusReport | None = Field(
+        default=None,
+        description="Final MDT Consensus Report payload when entry_type='consensus_report'.",
+    )
+    directive_action: DirectiveAction | None = Field(
+        default=None,
+        description="Attending action kind when entry_type='attending_directive'.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_payload_for_entry_type(self) -> DiscussionEntry:
+        if self.entry_type in ("case_presentation", "attending_directive") and not self.message:
+            raise ValueError(f"message must be non-empty when entry_type='{self.entry_type}'.")
+        if self.entry_type == "initial_differential" and self.initial_differential is None:
+            raise ValueError(
+                "initial_differential must be set when entry_type='initial_differential'."
+            )
+        if self.entry_type == "doctor_turn" and self.doctor_turn is None:
+            raise ValueError("doctor_turn must be set when entry_type='doctor_turn'.")
+        if self.entry_type == "crit_evaluation" and self.round_evaluation is None:
+            raise ValueError("round_evaluation must be set when entry_type='crit_evaluation'.")
+        if self.entry_type == "consensus_report" and self.consensus_report is None:
+            raise ValueError("consensus_report must be set when entry_type='consensus_report'.")
+        if self.entry_type == "attending_directive" and self.directive_action is None:
+            raise ValueError(
+                "directive_action must be set when entry_type='attending_directive'."
+            )
+        return self
+
