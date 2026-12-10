@@ -1,0 +1,41 @@
+# MDT Medical Debate Engine — Docker Compose
+#
+# First-time corpus ingestion (populates ./data/chroma_db):
+#   docker compose --profile ingest run --rm ingest
+#
+# Launch the Streamlit UI on http://localhost:8501:
+#   docker compose up --build
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mdt-debate-engine:latest
+    env_file:
+      - .env
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./data/chroma_db:/app/data/chroma_db
+      - hf_cache:/root/.cache/huggingface
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mdt-debate-engine:latest
+    profiles:
+      - ingest
+    env_file:
+      - .env
+    volumes:
+      - ./data/chroma_db:/app/data/chroma_db
+      - hf_cache:/root/.cache/huggingface
+    command: ["python", "scripts/ingest_corpus.py"]
+
+volumes:
+  hf_cache:

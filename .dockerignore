@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+.env
+.pytest_cache
+.ruff_cache
+tests
+eval/results/*.jsonl
+eval/results/*.json
+data/chroma_db
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
