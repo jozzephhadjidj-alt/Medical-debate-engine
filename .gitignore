@@ -4,4 +4,5 @@ __pycache__/
 *.pyc
 data/chroma_db/
 eval/results/*.json
+eval/results/*.jsonl
 legacy_reference/

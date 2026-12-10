@@ -6,7 +6,7 @@ import ctypes
 import importlib.util
 import logging
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -107,6 +107,21 @@ def _distance_to_similarity(distance: float) -> float:
     return round(max(0.0, min(1.0, similarity)), 6)
 
 
+def _normalize_title(title: str) -> str:
+    """Normalize a document title for case- and whitespace-insensitive deduplication."""
+    return " ".join(title.lower().split())
+
+
+def _extract_doc_key(metadata: Mapping[str, Any], source_id: str) -> str:
+    """Resolve a stable per-document key so multi-chunk articles deduplicate cleanly."""
+    raw_doc_id = str(metadata.get("doc_id") or "").strip()
+    if raw_doc_id:
+        return raw_doc_id.lower()
+    if "#chunk-" in source_id:
+        return source_id.split("#chunk-", 1)[0].strip().lower()
+    return source_id.strip().lower()
+
+
 class MedicalRetriever:
     """Persistent ChromaDB retriever with injectable embeddings and fail-fast validation."""
 
@@ -170,60 +185,102 @@ class MedicalRetriever:
         collection = self._open_collection()
         return int(collection.count())
 
-    def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
-        """Retrieve the top-k most relevant medical chunks for a clinical query."""
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        min_score: float = 0.0,
+    ) -> list[RetrievedChunk]:
+        """Retrieve up to top-k deduplicated medical chunks above `min_score`."""
         cleaned_query = query.strip()
         if not cleaned_query:
             raise ValueError("Query must be a non-empty string.")
         if top_k < 1:
             raise ValueError("top_k must be at least 1.")
+        if not 0.0 <= min_score <= 1.0:
+            raise ValueError("min_score must be between 0.0 and 1.0.")
 
         collection = self._open_collection()
         total_docs = collection.count()
-        n_results = min(top_k, total_docs)
 
         embedder = self._get_embedder()
         query_embeddings = _normalize_vectors(embedder([cleaned_query]))
         if len(query_embeddings) != 1 or not query_embeddings[0]:
             raise ValueError("Embedding function must return a single non-empty vector for a query.")
 
-        results = collection.query(
-            query_embeddings=query_embeddings,
-            n_results=n_results,
-            include=["documents", "metadatas", "distances"],
-        )
-
-        ids = (results.get("ids") or [[]])[0]
-        documents = (results.get("documents") or [[]])[0]
-        metadatas = (results.get("metadatas") or [[]])[0]
-        distances = (results.get("distances") or [[]])[0]
-
+        candidate_pool = min(top_k * 3, total_docs)
         chunks: list[RetrievedChunk] = []
-        for chunk_id, doc_text, metadata, distance in zip(
-            ids, documents, metadatas, distances, strict=True
-        ):
-            meta = metadata or {}
-            source_id = str(meta.get("source_id") or chunk_id or meta.get("doc_id") or "unknown")
-            title = str(meta.get("title") or "Untitled Medical Reference")
-            source = str(meta.get("source") or "Medical Knowledge Base")
-            content = str(doc_text or "").strip()
-            if not content:
-                continue
 
-            chunks.append(
-                RetrievedChunk(
+        while True:
+            results = collection.query(
+                query_embeddings=query_embeddings,
+                n_results=candidate_pool,
+                include=["documents", "metadatas", "distances"],
+            )
+
+            ids = (results.get("ids") or [[]])[0]
+            documents = (results.get("documents") or [[]])[0]
+            metadatas = (results.get("metadatas") or [[]])[0]
+            distances = (results.get("distances") or [[]])[0]
+
+            candidates: list[tuple[RetrievedChunk, str, str]] = []
+            filtered_by_score = False
+            for chunk_id, doc_text, metadata, distance in zip(
+                ids, documents, metadatas, distances, strict=True
+            ):
+                meta = metadata or {}
+                source_id = str(
+                    meta.get("source_id") or chunk_id or meta.get("doc_id") or "unknown"
+                )
+                title = str(meta.get("title") or "Untitled Medical Reference")
+                source = str(meta.get("source") or "Medical Knowledge Base")
+                content = str(doc_text or "").strip()
+                if not content:
+                    continue
+
+                score = _distance_to_similarity(distance)
+                if score < min_score:
+                    filtered_by_score = True
+                    continue
+
+                chunk = RetrievedChunk(
                     source_id=source_id,
                     title=title,
                     source=source,
                     content=content,
-                    score=_distance_to_similarity(distance),
+                    score=score,
                 )
-            )
+                candidates.append(
+                    (chunk, _extract_doc_key(meta, source_id), _normalize_title(title))
+                )
 
-        chunks.sort(key=lambda item: item.score, reverse=True)
+            candidates.sort(key=lambda item: item[0].score, reverse=True)
+
+            chunks = []
+            seen_doc_keys: set[str] = set()
+            seen_titles: set[str] = set()
+            for chunk, doc_key, title_key in candidates:
+                if (doc_key and doc_key in seen_doc_keys) or (
+                    title_key and title_key in seen_titles
+                ):
+                    continue
+                if doc_key:
+                    seen_doc_keys.add(doc_key)
+                if title_key:
+                    seen_titles.add(title_key)
+                chunks.append(chunk)
+                if len(chunks) >= top_k:
+                    break
+
+            if len(chunks) >= top_k or filtered_by_score or candidate_pool >= total_docs:
+                break
+            candidate_pool = min(candidate_pool * 3, total_docs)
+
         logger.debug(
-            "Retrieved %d chunk(s) from '%s' for query=%r",
+            "Retrieved %d deduplicated chunk(s) from candidate pool of %d in '%s' for query=%r",
             len(chunks),
+            candidate_pool,
             self.collection_name,
             cleaned_query[:80],
         )
@@ -234,19 +291,20 @@ def retrieve(
     query: str,
     top_k: int = 5,
     *,
+    min_score: float = 0.0,
     persist_dir: Path | str | None = None,
     collection_name: str | None = None,
     embedding_function: EmbeddingCallable | None = None,
     embedding_model: str | None = None,
 ) -> list[RetrievedChunk]:
-    """Retrieve top-k clinical literature chunks from the persistent ChromaDB store."""
+    """Retrieve top-k deduplicated clinical chunks from the persistent ChromaDB store."""
     retriever = MedicalRetriever(
         persist_dir=persist_dir,
         collection_name=collection_name,
         embedding_function=embedding_function,
         embedding_model=embedding_model,
     )
-    return retriever.retrieve(query=query, top_k=top_k)
+    return retriever.retrieve(query=query, top_k=top_k, min_score=min_score)
 
 
 def format_context_for_prompt(chunks: Sequence[RetrievedChunk]) -> str:

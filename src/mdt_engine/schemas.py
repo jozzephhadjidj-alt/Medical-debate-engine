@@ -67,7 +67,10 @@ class DoctorTurn(_MdtBaseModel):
     )
     rebuttal: str = Field(
         default="",
-        description="Direct evidence-based rebuttal to the opponent's previous turn.",
+        description=(
+            'Direct evidence-based rebuttal to the opponent\'s previous turn; '
+            'MUST be an empty string "" on Round 1 opening statements.'
+        ),
     )
     recommended_next_steps: list[str] = Field(
         ...,
@@ -76,7 +79,10 @@ class DoctorTurn(_MdtBaseModel):
     )
     citations: list[str] = Field(
         default_factory=list,
-        description="Citations or source references drawn from retrieved medical literature.",
+        description=(
+            "Citations drawn ONLY from genuinely relevant retrieved medical literature; "
+            "return [] when none of the retrieved passages apply."
+        ),
     )
     current_differential: list[str] = Field(
         ...,

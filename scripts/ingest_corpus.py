@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import random
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -122,8 +123,9 @@ def select_balanced_records(
     records: Iterable[Mapping[str, Any]],
     *,
     limit: int,
+    seed: int = 42,
 ) -> list[dict[str, str]]:
-    """Select up to `limit` clean clinical records balanced across symptoms, tests, and diseases."""
+    """Select up to `limit` shuffled clinical records balanced across question types."""
     if limit < 1:
         raise ValueError("limit must be at least 1.")
 
@@ -157,6 +159,10 @@ def select_balanced_records(
 
     ordered_keys = [key for key in PRIORITY_QTYPES if key in buckets]
     ordered_keys.extend(sorted(key for key in buckets if key not in PRIORITY_QTYPES))
+
+    rng = random.Random(seed)
+    for key in ordered_keys:
+        rng.shuffle(buckets[key])
 
     selected: list[dict[str, str]] = []
     bucket_indices = {key: 0 for key in ordered_keys}
@@ -223,6 +229,7 @@ def ingest_records(
     collection_name: str,
     embedding_function: EmbeddingCallable,
     limit: int | None = None,
+    seed: int = 42,
     chunk_size: int = 800,
     chunk_overlap: int = 120,
     batch_size: int = 128,
@@ -256,7 +263,7 @@ def ingest_records(
         client.delete_collection(name=collection_name)
 
     effective_limit = limit if limit is not None else max(1, len(records))
-    selected_records = select_balanced_records(records, limit=effective_limit)
+    selected_records = select_balanced_records(records, limit=effective_limit, seed=seed)
     chunks = build_chunks_from_records(
         selected_records,
         chunk_size=chunk_size,
@@ -332,6 +339,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Maximum number of clinical records to ingest (default: 1000).",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for stratified shuffling across the full corpus (default: 42).",
+    )
+    parser.add_argument(
         "--persist-dir",
         type=Path,
         default=settings.chroma_persist_dir,
@@ -381,6 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         collection_name=args.collection_name,
         embedding_function=embedder,
         limit=args.limit,
+        seed=args.seed,
         chunk_size=args.chunk_size,
         chunk_overlap=args.chunk_overlap,
         skip_existing=args.skip_existing,

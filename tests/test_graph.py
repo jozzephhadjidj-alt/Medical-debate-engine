@@ -652,6 +652,33 @@ class TestNonInteractiveAndEdgeCases:
             assert "YOUR OWN" in call["user"]
             assert "NEVER list your opponent's diagnoses" in call["user"]
 
+    async def test_round_one_empty_rebuttal_and_relevant_only_citation_prompts(self) -> None:
+        llm = _StubLLMClient()
+        crit = _StubCritEngine()
+        retriever = _StubRetriever()
+        engine = MDTDebateEngine(llm_client=llm, crit_engine=crit, retriever=retriever)
+
+        await engine.start_session(
+            "58yo with crushing substernal chest pain radiating to the left arm",
+            thread_id="case-r1-prompts",
+        )
+
+        round1_turns = [c for c in llm.calls if c["response_model"] is DoctorTurn]
+        assert len(round1_turns) == 2
+        for call in round1_turns:
+            assert 'empty string `""` for `rebuttal`' in call["user"]
+            assert "YOUR OPPONENT'S PREVIOUS POSITION" not in call["user"]
+            assert "ONLY when a retrieved passage is genuinely relevant" in call["user"]
+            assert "return `citations=[]`" in call["user"]
+
+        await engine.resume_session("case-r1-prompts", "continue")
+        round2_turns = [c for c in llm.calls if c["response_model"] is DoctorTurn][-2:]
+        assert len(round2_turns) == 2
+        for call in round2_turns:
+            assert "YOUR OPPONENT'S PREVIOUS POSITION" in call["user"]
+            assert 'empty string `""` for `rebuttal`' not in call["user"]
+            assert "rebut your opponent's previous position" in call["user"]
+
     def test_graph_module_has_no_print_sleep_or_regex(self) -> None:
         graph_path = Path(__file__).resolve().parents[1] / "src" / "mdt_engine" / "graph.py"
         source = graph_path.read_text(encoding="utf-8")

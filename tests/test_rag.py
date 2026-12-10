@@ -163,6 +163,123 @@ class TestPersistentRAG:
             retriever.retrieve("   ")
         with pytest.raises(ValueError, match="top_k"):
             retriever.retrieve("fever", top_k=0)
+        with pytest.raises(ValueError, match="min_score"):
+            retriever.retrieve("fever", min_score=-0.1)
+        with pytest.raises(ValueError, match="min_score"):
+            retriever.retrieve("fever", min_score=1.1)
+
+    def test_retrieve_deduplicates_by_doc_id_and_normalized_title(self, tmp_path: Path) -> None:
+        ingest_mod = _load_ingest_module()
+        db_dir = tmp_path / "dedup_chroma_db"
+        collection_name = "dedup_medical_kb"
+
+        long_cardio_answer = " ".join(
+            f"Segment {i}: Acute myocardial infarction causes substernal chest pain, "
+            "diaphoresis, ST-elevation, and elevated cardiac troponin."
+            for i in range(18)
+        )
+        records = [
+            {
+                "doc_id": "cardio-001",
+                "Question": "What are the symptoms of Acute Myocardial Infarction?",
+                "Answer": long_cardio_answer,
+                "qtype": "symptoms",
+            },
+            {
+                "doc_id": "cardio-dup-title",
+                "Question": "  what are the symptoms of   acute myocardial infarction? ",
+                "Answer": (
+                    "Chest pain, ST-elevation, and troponin rise characterize acute myocardial "
+                    "infarction in emergency cardiology."
+                ),
+                "qtype": "information",
+            },
+            {
+                "doc_id": "pulm-001",
+                "Question": "What are the signs of Pulmonary Embolism?",
+                "Answer": (
+                    "Pulmonary embolism presents with acute pleuritic chest pain, dyspnea, "
+                    "tachycardia, and hypoxia."
+                ),
+                "qtype": "symptoms",
+            },
+            {
+                "doc_id": "neuro-001",
+                "Question": "What are the symptoms of Subarachnoid Hemorrhage?",
+                "Answer": (
+                    "Subarachnoid hemorrhage presents with sudden thunderclap headache, "
+                    "neck stiffness, and photophobia."
+                ),
+                "qtype": "symptoms",
+            },
+        ]
+
+        indexed_count = ingest_mod.ingest_records(
+            records,
+            persist_dir=db_dir,
+            collection_name=collection_name,
+            embedding_function=fake_embedder,
+            limit=10,
+            chunk_size=300,
+            chunk_overlap=40,
+        )
+        assert indexed_count >= 5
+
+        retriever = MedicalRetriever(
+            persist_dir=db_dir,
+            collection_name=collection_name,
+            embedding_function=fake_embedder,
+        )
+        results = retriever.retrieve(
+            "substernal chest pain diaphoresis ST-elevation troponin myocardial infarction",
+            top_k=3,
+        )
+
+        assert len(results) == 3
+        doc_ids = [chunk.source_id.split("#chunk-", 1)[0] for chunk in results]
+        normalized_titles = [" ".join(chunk.title.lower().split()) for chunk in results]
+        assert len(set(doc_ids)) == 3
+        assert len(set(normalized_titles)) == 3
+        assert doc_ids[0] in {"cardio-001", "cardio-dup-title"}
+        assert "pulm-001" in doc_ids
+        assert "neuro-001" in doc_ids
+
+    def test_retrieve_min_score_filters_low_similarity_chunks(self, tmp_path: Path) -> None:
+        ingest_mod = _load_ingest_module()
+        db_dir = tmp_path / "min_score_db"
+        collection_name = "min_score_kb"
+
+        ingest_mod.ingest_records(
+            SAMPLE_RECORDS,
+            persist_dir=db_dir,
+            collection_name=collection_name,
+            embedding_function=fake_embedder,
+            limit=3,
+        )
+        retriever = MedicalRetriever(
+            persist_dir=db_dir,
+            collection_name=collection_name,
+            embedding_function=fake_embedder,
+        )
+
+        all_chunks = retriever.retrieve("bacterial meningitis fever neck stiffness", top_k=3)
+        assert len(all_chunks) == 3
+
+        threshold = (all_chunks[0].score + all_chunks[1].score) / 2.0
+        filtered = retriever.retrieve(
+            "bacterial meningitis fever neck stiffness",
+            top_k=3,
+            min_score=threshold,
+        )
+        assert len(filtered) == 1
+        assert filtered[0].source_id == all_chunks[0].source_id
+
+        empty = retriever.retrieve(
+            "bacterial meningitis fever neck stiffness",
+            top_k=3,
+            min_score=1.0,
+        )
+        assert empty == []
 
     def test_check_health_and_lazy_client_caching(self, tmp_path: Path) -> None:
         ingest_mod = _load_ingest_module()
@@ -340,3 +457,32 @@ class TestIngestionHelpers:
         assert all(len(chunk) <= 250 for chunk in chunks)
         assert "Sentence number 0" in chunks[0]
         assert "Sentence number 39" in chunks[-1]
+
+    def test_select_balanced_records_shuffles_deterministically_across_domains(self) -> None:
+        ingest_mod = _load_ingest_module()
+        skewed_corpus = [
+            {
+                "doc_id": f"niddk-{i:03d}",
+                "Question": f"What are the symptoms of Kidney Disease {i}?",
+                "Answer": f"Renal presentation detail number {i} from NIDDK.",
+                "qtype": "symptoms",
+            }
+            for i in range(25)
+        ] + [
+            {
+                "doc_id": f"specialty-{i:03d}",
+                "Question": f"What are the symptoms of Cardiology Neurology Condition {i}?",
+                "Answer": f"Cardiopulmonary and neurologic findings detail {i}.",
+                "qtype": "symptoms",
+            }
+            for i in range(25)
+        ]
+
+        sample_a = ingest_mod.select_balanced_records(skewed_corpus, limit=12, seed=42)
+        sample_b = ingest_mod.select_balanced_records(skewed_corpus, limit=12, seed=42)
+        sample_c = ingest_mod.select_balanced_records(skewed_corpus, limit=12, seed=99)
+
+        assert [r["doc_id"] for r in sample_a] == [r["doc_id"] for r in sample_b]
+        assert [r["doc_id"] for r in sample_a] != [r["doc_id"] for r in sample_c]
+        assert any(r["doc_id"].startswith("specialty-") for r in sample_a)
+        assert any(r["doc_id"].startswith("niddk-") for r in sample_a)

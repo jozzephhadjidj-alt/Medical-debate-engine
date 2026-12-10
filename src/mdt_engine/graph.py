@@ -65,7 +65,8 @@ CONSENSUS_SYSTEM_PROMPT = (
     "4. Safety-Net Tiering: Place low-probability / high-acuity zebras clearly in a safety-net "
     "or rule-out tier (`Must-exclude` or `Low` likelihood) with clear escalation criteria.\n"
     "5. Authoritative Chart Integration: Reconcile all confirmed Attending Physician Chart data "
-    "and ground clinical claims in retrieved `[Source N]` literature citations when available."
+    "and ground clinical claims in retrieved `[Source N]` literature citations only when a "
+    "retrieved passage is genuinely relevant."
 )
 
 
@@ -532,19 +533,34 @@ class MDTDebateEngine:
         literature_block = ""
         if rag_context:
             literature_block = (
-                "\nGROUNDED MEDICAL LITERATURE (cite inline using exact `[Source N]` tags):\n"
+                "\nGROUNDED MEDICAL LITERATURE (cite inline using exact `[Source N]` tags ONLY when relevant):\n"
                 f"{rag_context}\n\n"
                 "CITATION RULES:\n"
-                "- Cite supporting evidence inline with `[Source N]` inside clinical_reasoning "
-                "and rebuttal whenever the retrieved literature applies.\n"
-                "- Record each cited reference (e.g., `[Source 1] <Title>`) in `citations`.\n"
+                "- Cite supporting evidence inline with `[Source N]` inside `clinical_reasoning` "
+                "and `rebuttal` ONLY when a retrieved passage is genuinely relevant to the "
+                "patient's presentation or differential.\n"
+                "- If NONE of the retrieved passages are clinically relevant to this patient's "
+                "case, ignore them completely and return `citations=[]` — NEVER force or shoehorn "
+                "unrelated passages into your reasoning.\n"
+                "- Record each genuinely cited reference (e.g., `[Source 1] <Title>`) in `citations`.\n"
                 "- Never invent a `[Source N]` number that is not listed above.\n"
             )
 
+        is_opening_round = round_number == 0 or opponent_turn is None
         opponent_block = (
-            _format_opponent_turn(opponent_role, opponent_turn)
-            if opponent_turn is not None and round_number > 0
-            else ""
+            ""
+            if is_opening_round
+            else _format_opponent_turn(opponent_role, opponent_turn)
+        )
+        rebuttal_instruction = (
+            "- This is Round 1 (opening statement before seeing your opponent's turn): "
+            'you MUST return an empty string `""` for `rebuttal` — do NOT invent or rebut '
+            "a hypothetical opponent.\n"
+            if is_opening_round
+            else (
+                "- Directly address and rebut your opponent's previous position in `rebuttal` "
+                "with clinical evidence.\n"
+            )
         )
         chart_block = _format_patient_chart(clinical_evidence_log)
         diagnosis_lines = "\n".join(f"  - {diagnosis}" for diagnosis in diagnoses)
@@ -560,8 +576,9 @@ class MDTDebateEngine:
             "Instructions:\n"
             "- Provide a punchy 2-3 sentence summary of your stance and top diagnosis.\n"
             "- Present detailed clinical reasoning grounded in symptoms, confirmed chart data, "
-            "and `[Source N]` literature citations when applicable.\n"
-            "- If Round > 1, directly rebut your opponent in `rebuttal`.\n"
+            "and `[Source N]` literature citations ONLY when a retrieved passage is genuinely "
+            "relevant (otherwise ignore irrelevant chunks and return `citations=[]`).\n"
+            f"{rebuttal_instruction}"
             "- Recommend concrete, clinically appropriate diagnostic next steps.\n"
             "- Update `current_differential` with ONLY surviving viable diagnoses from your "
             "position.\n"
