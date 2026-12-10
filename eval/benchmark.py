@@ -96,6 +96,26 @@ EXCLUDED_ANSWER_PREFIXES: tuple[str, ...] = (
     "discontinue ",
 )
 
+JUDGE_SYSTEM_PROMPT = (
+    "You are a board-certified medical grader evaluating diagnostic recall. "
+    "Determine whether the candidate diagnoses match the ground-truth diagnosis.\n\n"
+    "MATCHING RULES:\n"
+    "- Count standard clinical synonyms, abbreviations, eponyms, and clinically "
+    "equivalent phrasing as a match (e.g., 'MI' or 'STEMI' matches 'Acute myocardial "
+    "infarction'; 'COPD' matches 'Chronic obstructive pulmonary disease'; "
+    "'PCOS' matches 'Polycystic ovarian syndrome (PCOS)').\n"
+    "- ASYMMETRIC SPECIFICITY (Broad Ground Truth -> Specific Prediction = MATCH): "
+    "If the ground-truth MedQA label is a broad diagnostic category (e.g., 'Toxic exposure'), "
+    "a clinically valid specific subtype or etiology that directly belongs to that category "
+    "(e.g., 'Carbon monoxide poisoning') MUST count as a match.\n"
+    "- ASYMMETRIC SPECIFICITY (Specific Ground Truth -> Broad Prediction = NO MATCH): "
+    "Do NOT count an overly broad prediction (e.g., 'Infection' or 'Cancer') as a match "
+    "for a specific ground-truth diagnosis (e.g., 'Biliary atresia'), and do NOT count "
+    "merely related organ-system conditions as a match.\n"
+    "- Set `top1_match=True` ONLY if candidate [1] matches the ground truth.\n"
+    "- Set `top3_match=True` if ANY of candidates [1], [2], or [3] matches."
+)
+
 
 class _BenchmarkBaseModel(BaseModel):
     """Shared base schema enforcing closed fields and trimmed strings."""
@@ -375,6 +395,20 @@ def append_checkpoint_record(jsonl_path: Path, record: BenchmarkRunRecord) -> No
         handle.flush()
 
 
+def write_checkpoint_records(
+    jsonl_path: Path,
+    records: Iterable[BenchmarkRunRecord],
+) -> None:
+    """Atomically rewrite checkpoint records to `runs.jsonl`."""
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = jsonl_path.with_suffix(".jsonl.tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(record.model_dump_json() + "\n")
+        handle.flush()
+    tmp_path.replace(jsonl_path)
+
+
 async def run_baseline_single_llm(
     vignette: str,
     llm_client: LLMClient,
@@ -506,20 +540,7 @@ async def judge_differential(
     messages: list[ChatCompletionMessageParam] = [
         {
             "role": "system",
-            "content": (
-                "You are a board-certified medical grader evaluating diagnostic recall. "
-                "Determine whether the candidate diagnoses match the ground-truth diagnosis.\n\n"
-                "MATCHING RULES:\n"
-                "- Count standard clinical synonyms, abbreviations, eponyms, and clinically "
-                "equivalent phrasing as a match (e.g., 'MI' or 'STEMI' matches 'Acute myocardial "
-                "infarction'; 'COPD' matches 'Chronic obstructive pulmonary disease'; "
-                "'PCOS' matches 'Polycystic ovarian syndrome (PCOS)').\n"
-                "- Count a more specific subtype of the exact ground-truth condition as a match.\n"
-                "- Do NOT count overly broad parent categories (e.g., 'Infection' or 'Cancer') "
-                "or merely related organ-system conditions as a match.\n"
-                "- Set `top1_match=True` ONLY if candidate [1] matches the ground truth.\n"
-                "- Set `top3_match=True` if ANY of candidates [1], [2], or [3] matches."
-            ),
+            "content": JUDGE_SYSTEM_PROMPT,
         },
         {
             "role": "user",
@@ -659,6 +680,91 @@ async def evaluate_benchmark(
                 record.total_tokens,
                 record.judge_tokens,
             )
+
+    active_records: list[BenchmarkRunRecord] = []
+    for case in cases:
+        for mode in modes:
+            record = completed.get((case.case_id, mode))
+            if record is not None:
+                active_records.append(record)
+    return active_records
+
+
+async def rejudge_benchmark(
+    cases: Sequence[BenchmarkCase],
+    *,
+    modes: Sequence[EvaluationMode],
+    output_dir: Path,
+    llm_client: LLMClient,
+    max_concurrency: int = 3,
+) -> list[BenchmarkRunRecord]:
+    """Re-score existing checkpointed records without re-running inference calls."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = output_dir / "runs.jsonl"
+    completed = load_checkpoint_records(jsonl_path)
+    if not completed:
+        raise FileNotFoundError(
+            f"No existing checkpoint records found at '{jsonl_path}' to re-judge."
+        )
+
+    target_keys = [
+        (case.case_id, mode)
+        for case in cases
+        for mode in modes
+        if (case.case_id, mode) in completed
+    ]
+    missing_count = (len(cases) * len(modes)) - len(target_keys)
+    logger.info(
+        "Re-judging %d existing checkpoint record(s) from '%s' (%d pair(s) not yet cached).",
+        len(target_keys),
+        jsonl_path,
+        missing_count,
+    )
+
+    semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+    async def _score_one(
+        idx: int,
+        key: tuple[str, EvaluationMode],
+    ) -> tuple[tuple[str, EvaluationMode], BenchmarkRunRecord]:
+        existing = completed[key]
+        async with semaphore:
+            verdict, judge_usage = await judge_differential(
+                existing.ground_truth,
+                existing.predicted_differential,
+                llm_client,
+            )
+        updated = existing.model_copy(
+            update={
+                "top1_match": verdict.top1_match,
+                "top3_match": verdict.top3_match,
+                "matched_diagnosis": verdict.matched_diagnosis,
+                "judge_rationale": verdict.rationale,
+                "judge_tokens": judge_usage.total_tokens,
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+            }
+        )
+        logger.info(
+            "[%d/%d] Re-judged case_id=%s mode=%s top1=%s->%s top3=%s->%s judge_tokens=%d",
+            idx,
+            len(target_keys),
+            updated.case_id,
+            updated.mode,
+            existing.top1_match,
+            updated.top1_match,
+            existing.top3_match,
+            updated.top3_match,
+            updated.judge_tokens,
+        )
+        return key, updated
+
+    scored_pairs = await asyncio.gather(
+        *(_score_one(idx, key) for idx, key in enumerate(target_keys, start=1))
+    )
+    for key, updated in scored_pairs:
+        completed[key] = updated
+
+    write_checkpoint_records(jsonl_path, completed.values())
 
     active_records: list[BenchmarkRunRecord] = []
     for case in cases:
@@ -820,8 +926,10 @@ def generate_summary_markdown(
             ),
             (
                 "- **Scoring**: Top-1 and Top-3 Diagnostic Recall are graded by a structured "
-                "Pydantic LLM-as-judge (`temperature=0.0`) to recognize standard clinical "
-                "synonyms and abbreviations while rejecting overly broad parent categories."
+                "Pydantic LLM-as-judge (`temperature=0.0`) using an asymmetric specificity rule: "
+                "standard clinical synonyms, abbreviations, and clinically valid specific "
+                "subtypes/etiologies of a broad ground-truth label count as matches, whereas "
+                "overly broad predictions against a specific ground truth are rejected."
             ),
             (
                 f"- **Sample Size & Limitations**: {sample_caveat} Multi-agent debate trades "
@@ -993,6 +1101,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=1,
         help="Number of debate rounds for mdt_debate mode (default: 1).",
     )
+    parser.add_argument(
+        "--rejudge",
+        action="store_true",
+        default=False,
+        help=(
+            "Re-score existing records in runs.jsonl with the updated judge without "
+            "re-running inference calls, then regenerate summary.md and benchmark_chart.png."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1009,19 +1126,27 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
     )
 
     retriever: MedicalRetriever | None = None
-    if "baseline_rag" in args.modes or "mdt_debate" in args.modes:
+    if not args.rejudge and ("baseline_rag" in args.modes or "mdt_debate" in args.modes):
         retriever = MedicalRetriever()
 
     async with LLMClient(settings=settings) as llm_client:
-        records = await evaluate_benchmark(
-            cases,
-            modes=args.modes,
-            output_dir=args.output_dir,
-            llm_client=llm_client,
-            retriever=retriever,
-            rounds=args.rounds,
-            rag_top_k=args.rag_top_k,
-        )
+        if args.rejudge:
+            records = await rejudge_benchmark(
+                cases,
+                modes=args.modes,
+                output_dir=args.output_dir,
+                llm_client=llm_client,
+            )
+        else:
+            records = await evaluate_benchmark(
+                cases,
+                modes=args.modes,
+                output_dir=args.output_dir,
+                llm_client=llm_client,
+                retriever=retriever,
+                rounds=args.rounds,
+                rag_top_k=args.rag_top_k,
+            )
 
     summaries = aggregate_mode_summaries(records, modes=args.modes)
     summary_md = generate_summary_markdown(

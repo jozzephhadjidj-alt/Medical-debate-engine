@@ -177,7 +177,10 @@ class _FakeLLMClient:
             )
 
         if response_model is self._bench.DiagnosisJudgeResult:
-            self.judge_calls.append({"user": user_text, "temperature": temperature})
+            system_text = str(messages[0]["content"])
+            self.judge_calls.append(
+                {"system": system_text, "user": user_text, "temperature": temperature}
+            )
             lines = [line.strip() for line in user_text.splitlines() if line.strip()]
             gt_idx = lines.index("Ground-Truth Diagnosis:") + 1
             ground_truth = lines[gt_idx].lower()
@@ -192,6 +195,8 @@ class _FakeLLMClient:
                 if ground_truth in c or c in ground_truth:
                     return True
                 if "myocardial infarction" in ground_truth and c in {"mi", "stemi"}:
+                    return True
+                if "toxic exposure" in ground_truth and "carbon monoxide poisoning" in c:
                     return True
                 return "polycystic ovarian syndrome" in ground_truth and "pcos" in c
 
@@ -315,6 +320,28 @@ class TestVignetteFilteringAndSampling:
         )
         assert verdict.top1_match is True
         assert verdict.top3_match is True
+
+    async def test_judge_prompt_enforces_asymmetric_specificity_rule(self) -> None:
+        bench = _load_benchmark_module()
+        llm = _FakeLLMClient(bench)
+
+        verdict, _ = await bench.judge_differential(
+            "Toxic exposure",
+            ["Carbon monoxide poisoning", "Polycythemia vera"],
+            llm,  # type: ignore[arg-type]
+        )
+
+        assert verdict.top1_match is True
+        assert verdict.top3_match is True
+        assert len(llm.judge_calls) == 1
+        system_prompt = llm.judge_calls[0]["system"]
+        assert system_prompt == bench.JUDGE_SYSTEM_PROMPT
+        assert "Toxic exposure" in system_prompt
+        assert "Carbon monoxide poisoning" in system_prompt
+        assert "MUST count as a match" in system_prompt
+        assert "Do NOT count an overly broad prediction" in system_prompt
+        assert "Infection" in system_prompt
+        assert "Biliary atresia" in system_prompt
 
 
 class TestCheckpointingAggregationAndOutputs:
@@ -469,6 +496,111 @@ class TestCheckpointingAggregationAndOutputs:
         raw_png = chart_path.read_bytes()
         assert len(raw_png) > 1000
         assert raw_png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    async def test_rejudge_updates_existing_checkpoints_without_inference(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        bench = _load_benchmark_module()
+
+        assert bench.parse_args([]).rejudge is False
+        assert bench.parse_args(["--limit", "3", "--rejudge"]).rejudge is True
+
+        cases = [
+            bench.BenchmarkCase(
+                case_id="medqa-00960",
+                vignette=(
+                    "A 45-year-old factory worker presents with headache, dizziness, elevated "
+                    "hemoglobin, and carboxyhemoglobinemia."
+                ),
+                ground_truth="Toxic exposure",
+            ),
+        ]
+        output_dir = tmp_path / "rejudge_results"
+        jsonl_path = output_dir / "runs.jsonl"
+
+        existing_mdt = bench.BenchmarkRunRecord(
+            case_id="medqa-00960",
+            mode="mdt_debate",
+            ground_truth="Toxic exposure",
+            predicted_differential=[
+                "Carbon monoxide poisoning / Chronic environmental hypoxia",
+                "Polycythemia vera",
+            ],
+            top1_match=False,
+            top3_match=False,
+            matched_diagnosis="",
+            judge_rationale="Old overly strict judge verdict.",
+            latency_seconds=78.105,
+            prompt_tokens=17118,
+            completion_tokens=4011,
+            total_tokens=21129,
+            judge_tokens=338,
+            retrieved_chunks_count=5,
+            model="gemini-2.5-flash",
+            timestamp_utc="2026-12-10T17:38:38+00:00",
+        )
+        other_case_record = bench.BenchmarkRunRecord(
+            case_id="medqa-00130",
+            mode="baseline_single_llm",
+            ground_truth="Biliary atresia",
+            predicted_differential=["Biliary atresia"],
+            top1_match=True,
+            top3_match=True,
+            matched_diagnosis="Biliary atresia",
+            judge_rationale="Exact match.",
+            latency_seconds=1.325,
+            prompt_tokens=329,
+            completion_tokens=145,
+            total_tokens=474,
+            judge_tokens=315,
+            retrieved_chunks_count=0,
+            model="gemini-2.5-flash",
+            timestamp_utc="2026-12-10T17:33:31+00:00",
+        )
+        bench.append_checkpoint_record(jsonl_path, other_case_record)
+        bench.append_checkpoint_record(jsonl_path, existing_mdt)
+
+        llm = _FakeLLMClient(bench)
+        rejudged_records = await bench.rejudge_benchmark(
+            cases,
+            modes=("mdt_debate",),
+            output_dir=output_dir,
+            llm_client=llm,  # type: ignore[arg-type]
+        )
+
+        # Only the judge ran; zero baseline inference calls occurred
+        assert len(llm.differential_calls) == 0
+        assert len(llm.judge_calls) == 1
+        assert len(rejudged_records) == 1
+
+        updated = rejudged_records[0]
+        assert updated.top1_match is True
+        assert updated.top3_match is True
+        assert "Carbon monoxide poisoning" in updated.matched_diagnosis
+        # Original inference metrics remain untouched
+        assert updated.latency_seconds == pytest.approx(78.105)
+        assert updated.prompt_tokens == 17118
+        assert updated.completion_tokens == 4011
+        assert updated.total_tokens == 21129
+        assert updated.retrieved_chunks_count == 5
+        assert updated.judge_tokens == 105
+
+        # runs.jsonl was rewritten cleanly while preserving unrelated checkpointed records
+        persisted = bench.load_checkpoint_records(jsonl_path)
+        assert len(persisted) == 2
+        assert persisted[("medqa-00960", "mdt_debate")].top1_match is True
+        assert persisted[("medqa-00130", "baseline_single_llm")].total_tokens == 474
+
+        # Summary and chart regenerate cleanly from re-judged records
+        summaries = bench.aggregate_mode_summaries(rejudged_records, modes=("mdt_debate",))
+        summary_md = bench.generate_summary_markdown(summaries, rejudged_records, cases)
+        summary_path = output_dir / "summary.md"
+        summary_path.write_text(summary_md, encoding="utf-8")
+        chart_path = bench.generate_benchmark_chart(summaries, output_dir / "benchmark_chart.png")
+        assert "100.0% (1/1)" in summary_path.read_text(encoding="utf-8")
+        assert chart_path.is_file()
+        assert chart_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
     def test_benchmark_module_adheres_to_rules(self) -> None:
         script_path = Path(__file__).resolve().parents[1] / "eval" / "benchmark.py"
