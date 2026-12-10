@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Self, TypeVar
@@ -87,20 +89,44 @@ class LLMClient:
         settings: Settings | None = None,
         *,
         client: AsyncOpenAI | None = None,
-        max_attempts: int = 5,
-        retry_initial_seconds: float = 0.5,
-        retry_max_seconds: float = 16.0,
+        max_attempts: int | None = None,
+        retry_initial_seconds: float | None = None,
+        retry_max_seconds: float | None = None,
         retry_jitter_seconds: float = 1.0,
+        max_concurrent_calls: int | None = None,
     ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1.")
-
         self.settings = settings or get_settings()
+        resolved_max_attempts = (
+            self.settings.llm_max_attempts if max_attempts is None else max_attempts
+        )
+        resolved_retry_initial = (
+            self.settings.llm_retry_initial_seconds
+            if retry_initial_seconds is None
+            else retry_initial_seconds
+        )
+        resolved_retry_max = (
+            self.settings.llm_retry_max_seconds if retry_max_seconds is None else retry_max_seconds
+        )
+        resolved_max_concurrent = (
+            self.settings.max_concurrent_llm_calls
+            if max_concurrent_calls is None
+            else max_concurrent_calls
+        )
+
+        if resolved_max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        if resolved_max_concurrent < 1:
+            raise ValueError("max_concurrent_calls must be at least 1.")
+
         self.provider: Literal["gemini", "ollama"] = self.settings.llm_provider
-        self._max_attempts = max_attempts
-        self._retry_initial_seconds = retry_initial_seconds
-        self._retry_max_seconds = retry_max_seconds
+        self._max_attempts = resolved_max_attempts
+        self._retry_initial_seconds = resolved_retry_initial
+        self._retry_max_seconds = resolved_retry_max
         self._retry_jitter_seconds = retry_jitter_seconds
+        self._max_concurrent_calls = resolved_max_concurrent
+        self._loop_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
 
         if self.provider == "gemini":
             self.base_url = self.settings.gemini_base_url
@@ -134,6 +160,15 @@ class LLMClient:
         """Close the underlying AsyncOpenAI transport if owned by this client."""
         if self._owns_client:
             await self._client.close()
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return a lazily initialized concurrency semaphore bound to the running event loop."""
+        loop = asyncio.get_running_loop()
+        semaphore = self._loop_semaphores.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(self._max_concurrent_calls)
+            self._loop_semaphores[loop] = semaphore
+        return semaphore
 
     async def _call_parse(self, request_kwargs: dict[str, Any]) -> Any:
         parse_fn = getattr(self._client.chat.completions, "parse", None)
@@ -220,11 +255,13 @@ class LLMClient:
             reraise=True,
         )
 
+        semaphore = self._get_semaphore()
         started_at = time.perf_counter()
         completion: Any = None
         async for attempt in retrying:
             with attempt:
-                completion = await self._call_parse(request_kwargs)
+                async with semaphore:
+                    completion = await self._call_parse(request_kwargs)
 
         latency_ms = (time.perf_counter() - started_at) * 1000.0
         parsed = self._extract_parsed(completion, response_model)

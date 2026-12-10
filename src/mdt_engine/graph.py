@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -176,8 +177,8 @@ def _format_patient_chart(clinical_evidence_log: Sequence[str]) -> str:
         "The following directives and clinical findings have been confirmed by the Attending "
         "Physician during this case. They are AUTHORITATIVE and CUMULATIVE.\n"
         "You MUST integrate ALL items into your reasoning and explicitly acknowledge them. "
-        "If any item rules out a diagnosis, move it to conceded_diagnoses and update "
-        "current_differential accordingly.\n\n"
+        "If any item rules out a diagnosis from YOUR OWN active differential, move it to "
+        "conceded_diagnoses and update current_differential accordingly.\n\n"
         f"{entries}\n"
         "============================================================\n"
     )
@@ -199,6 +200,20 @@ def _format_opponent_turn(opponent_role: str, turn: DoctorTurn) -> str:
     )
 
 
+def _build_crit_case_context(
+    symptoms: str,
+    clinical_evidence_log: Sequence[str],
+) -> str:
+    """Build compact patient symptoms and confirmed Attending Chart context for CRIT grounding."""
+    sections = [f"Patient Symptoms:\n{symptoms}"]
+    if clinical_evidence_log:
+        sections.append(
+            "Confirmed Attending Chart Data:\n"
+            + "\n".join(f"- {item}" for item in clinical_evidence_log)
+        )
+    return "\n\n".join(sections)
+
+
 def _build_crit_evaluation_document(
     symptoms: str,
     doctor_label: str,
@@ -206,11 +221,18 @@ def _build_crit_evaluation_document(
     clinical_evidence_log: Sequence[str],
 ) -> str:
     """Construct an isolated CRIT evaluation document directly from structured turn fields."""
-    sections = [
-        f"Patient Symptoms:\n{symptoms}",
-        f"{doctor_label}'s Summary:\n{turn.summary}",
-        f"{doctor_label}'s Clinical Reasoning:\n{turn.clinical_reasoning}",
-    ]
+    sections = [f"Patient Symptoms:\n{symptoms}"]
+    if clinical_evidence_log:
+        sections.append(
+            "Confirmed Attending Chart Data:\n"
+            + "\n".join(f"- {item}" for item in clinical_evidence_log)
+        )
+    sections.extend(
+        [
+            f"{doctor_label}'s Summary:\n{turn.summary}",
+            f"{doctor_label}'s Clinical Reasoning:\n{turn.clinical_reasoning}",
+        ]
+    )
     if turn.rebuttal:
         sections.append(f"{doctor_label}'s Rebuttal:\n{turn.rebuttal}")
     sections.append(
@@ -221,11 +243,6 @@ def _build_crit_evaluation_document(
         sections.append("Conceded Diagnoses: " + ", ".join(turn.conceded_diagnoses))
     if turn.citations:
         sections.append("Literature Citations: " + ", ".join(turn.citations))
-    if clinical_evidence_log:
-        sections.append(
-            "Confirmed Attending Chart Data:\n"
-            + "\n".join(f"- {item}" for item in clinical_evidence_log)
-        )
     return "\n\n".join(sections)
 
 
@@ -397,12 +414,30 @@ class MDTDebateEngine:
             interrupt_before=["human_review"],
         )
 
-    async def _evaluate_with_crit(self, document: str) -> tuple[CritBreakdown, TokenUsage]:
+    @staticmethod
+    def _supports_case_context(fn: Any) -> bool:
+        params = inspect.signature(fn).parameters
+        return "case_context" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    async def _evaluate_with_crit(
+        self,
+        document: str,
+        *,
+        case_context: str = "",
+    ) -> tuple[CritBreakdown, TokenUsage]:
         """Run CritEngine and capture TokenUsage when supported by the critic implementation."""
         evaluate_with_usage = getattr(self.crit, "evaluate_with_usage", None)
         if callable(evaluate_with_usage):
+            if self._supports_case_context(evaluate_with_usage):
+                return await evaluate_with_usage(document, case_context=case_context)
             return await evaluate_with_usage(document)
-        breakdown = await self.crit.evaluate(document)
+
+        if self._supports_case_context(self.crit.evaluate):
+            breakdown = await self.crit.evaluate(document, case_context=case_context)
+        else:
+            breakdown = await self.crit.evaluate(document)
         return breakdown, TokenUsage()
 
     async def _generate_initial_differential(
@@ -528,8 +563,11 @@ class MDTDebateEngine:
             "and `[Source N]` literature citations when applicable.\n"
             "- If Round > 1, directly rebut your opponent in `rebuttal`.\n"
             "- Recommend concrete, clinically appropriate diagnostic next steps.\n"
-            "- Update `current_differential` with ONLY surviving viable diagnoses, and list any "
-            "ruled-out hypotheses in `conceded_diagnoses`."
+            "- Update `current_differential` with ONLY surviving viable diagnoses from your "
+            "position.\n"
+            "- In `conceded_diagnoses`, list ONLY diagnoses dropped or ruled out from YOUR OWN "
+            "previous active differential listed above — NEVER list your opponent's diagnoses "
+            "(leave empty if none of your own diagnoses were dropped)."
         )
 
         messages: list[ChatCompletionMessageParam] = [
@@ -792,11 +830,12 @@ class MDTDebateEngine:
         doc_alternative = _build_crit_evaluation_document(
             symptoms, "Dr. Alternative", alternative_turn, clinical_evidence_log
         )
+        case_context = _build_crit_case_context(symptoms, clinical_evidence_log)
 
         (primary_crit, primary_crit_usage), (alternative_crit, alt_crit_usage) = (
             await asyncio.gather(
-                self._evaluate_with_crit(doc_primary),
-                self._evaluate_with_crit(doc_alternative),
+                self._evaluate_with_crit(doc_primary, case_context=case_context),
+                self._evaluate_with_crit(doc_alternative, case_context=case_context),
             )
         )
 

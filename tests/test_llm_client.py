@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -87,6 +88,22 @@ class TestLLMClientConfiguration:
             assert llm.provider == "ollama"
             assert llm.model == "llama3.1:8b"
             assert llm.base_url == "http://localhost:11434/v1"
+
+    def test_inherits_retry_and_concurrency_defaults_from_settings(self) -> None:
+        settings = Settings(_env_file=None, llm_provider="ollama")
+        assert settings.max_concurrent_llm_calls == 3
+        assert settings.llm_max_attempts == 8
+        assert settings.llm_retry_initial_seconds == 1.5
+        assert settings.llm_retry_max_seconds == 30.0
+
+        llm = LLMClient(settings=settings)
+        assert llm._max_attempts == 8
+        assert llm._retry_initial_seconds == 1.5
+        assert llm._retry_max_seconds == 30.0
+        assert llm._max_concurrent_calls == 3
+
+        with pytest.raises(ValueError, match="max_concurrent_calls"):
+            LLMClient(settings=settings, max_concurrent_calls=0)
 
 
 class TestGenerateStructured:
@@ -248,6 +265,46 @@ class TestRetryBehavior:
             )
 
         assert parse_mock.await_count == 1
+
+
+class TestConcurrencySemaphore:
+    async def test_caps_concurrent_llm_calls_using_settings_semaphore(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+        expected = _SampleOutput(diagnosis="SIBO", confidence=8)
+
+        async def delayed_parse(**_: object) -> SimpleNamespace:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.03)
+                return _make_completion(parsed=expected)
+            finally:
+                in_flight -= 1
+
+        mock_client, parse_mock = _make_mock_openai_client(delayed_parse)
+        settings = Settings(
+            _env_file=None,
+            llm_provider="ollama",
+            max_concurrent_llm_calls=2,
+        )
+        llm = LLMClient(settings=settings, client=mock_client)  # type: ignore[arg-type]
+
+        results = await asyncio.gather(
+            *(
+                llm.generate_structured(
+                    [{"role": "user", "content": f"Request {idx}"}],
+                    _SampleOutput,
+                )
+                for idx in range(6)
+            )
+        )
+
+        assert len(results) == 6
+        assert all(item.parsed == expected for item in results)
+        assert parse_mock.await_count == 6
+        assert max_in_flight == 2
 
 
 def test_token_usage_addition() -> None:

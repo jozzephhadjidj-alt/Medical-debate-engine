@@ -15,7 +15,7 @@ from mdt_engine.schemas import ArgumentValidation, CritBreakdown
 
 logger = logging.getLogger(__name__)
 
-MAX_DOCUMENT_CHARS = 3000
+MAX_DOCUMENT_CHARS = 8000
 
 CLAIM_EXTRACTION_SYSTEM_PROMPT = (
     "You are a clinical reasoning analyst. Extract the single primary clinical claim "
@@ -31,7 +31,9 @@ SUPPORTING_REASONS_SYSTEM_PROMPT = (
 COUNTERARGUMENTS_SYSTEM_PROMPT = (
     "You are a clinical reasoning analyst. Generate 2 to 3 distinct, clinically plausible "
     "counterarguments or rival diagnostic challenges that could weaken or refute the "
-    "stated clinical claim."
+    "stated clinical claim. When Patient Case Context is provided, ground your challenges "
+    "in the patient's symptoms, demographics, and confirmed Attending Chart or lab findings, "
+    "explicitly flagging any contradiction between the claim and confirmed patient data."
 )
 
 SUPPORTING_VALIDATION_SYSTEM_PROMPT = (
@@ -41,6 +43,9 @@ SUPPORTING_VALIDATION_SYSTEM_PROMPT = (
     "(10 = decisive direct support, 1 = weak or irrelevant support).\n"
     "2. theta (1-10): Clinical and evidentiary credibility of the reason and its basis "
     "(10 = well-established clinical evidence, 1 = speculative or unsupported).\n"
+    "When Patient Case Context is provided, explicitly check whether the reason aligns with "
+    "or contradicts confirmed patient labs, Attending Chart findings, or demographics; "
+    "penalize gamma and theta if the argument contradicts confirmed patient data.\n"
     "Provide a concise clinical justification for both scores."
 )
 
@@ -52,6 +57,9 @@ COUNTERARGUMENT_VALIDATION_SYSTEM_PROMPT = (
     "or weakens the claim (10 = decisive refutation of the claim, 1 = negligible challenge).\n"
     "2. theta (1-10): Clinical and evidentiary credibility of the counterargument and its basis "
     "(10 = well-established clinical evidence, 1 = speculative or unsupported).\n"
+    "When Patient Case Context is provided, explicitly check whether the counterargument "
+    "is corroborated by or contradicts confirmed patient labs, Attending Chart findings, "
+    "or demographics.\n"
     "Do NOT score how well it supports the claim; score how strongly it refutes or weakens it. "
     "Provide a concise clinical justification for both scores."
 )
@@ -156,6 +164,12 @@ class CritEngine:
             return cleaned[: self._max_document_chars] + "..."
         return cleaned
 
+    def _prepare_case_context(self, case_context: str) -> str:
+        cleaned = case_context.strip()
+        if len(cleaned) > self._max_document_chars:
+            return cleaned[: self._max_document_chars] + "..."
+        return cleaned
+
     async def extract_claim(self, document: str) -> tuple[str, TokenUsage]:
         """Extract the main clinical claim from a document."""
         messages: list[ChatCompletionMessageParam] = [
@@ -180,26 +194,42 @@ class CritEngine:
         reasons = [item.strip() for item in response.parsed.reasons if item.strip()]
         return reasons[: self._max_reasons], response.usage
 
-    async def find_counterarguments(self, claim: str) -> tuple[list[str], TokenUsage]:
+    async def find_counterarguments(
+        self,
+        claim: str,
+        case_context: str = "",
+    ) -> tuple[list[str], TokenUsage]:
         """Generate rival counterarguments that challenge the claim."""
+        cleaned_context = self._prepare_case_context(case_context)
+        user_content = (
+            f"Patient Case Context:\n{cleaned_context}\n\nClaim:\n{claim}"
+            if cleaned_context
+            else f"Claim:\n{claim}"
+        )
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": COUNTERARGUMENTS_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Claim:\n{claim}"},
+            {"role": "user", "content": user_content},
         ]
         response = await self._llm.generate_structured(messages, _ReasonList)
         counters = [item.strip() for item in response.parsed.reasons if item.strip()]
         return counters[: self._max_reasons], response.usage
 
     async def validate_supporting_reason(
-        self, reason: str, claim: str
+        self,
+        reason: str,
+        claim: str,
+        case_context: str = "",
     ) -> tuple[ArgumentValidation, TokenUsage]:
         """Score how strongly a supporting reason backs up the claim."""
+        cleaned_context = self._prepare_case_context(case_context)
+        user_content = (
+            f"Patient Case Context:\n{cleaned_context}\n\nClaim: {claim}\nSupporting Reason: {reason}"
+            if cleaned_context
+            else f"Claim: {claim}\nSupporting Reason: {reason}"
+        )
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": SUPPORTING_VALIDATION_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Claim: {claim}\nSupporting Reason: {reason}",
-            },
+            {"role": "user", "content": user_content},
         ]
         response = await self._llm.generate_structured(messages, _ValidationScore)
         validation = ArgumentValidation(
@@ -212,15 +242,22 @@ class CritEngine:
         return validation, response.usage
 
     async def validate_counterargument(
-        self, counterargument: str, claim: str
+        self,
+        counterargument: str,
+        claim: str,
+        case_context: str = "",
     ) -> tuple[ArgumentValidation, TokenUsage]:
         """Score how strongly a counterargument refutes or weakens the claim."""
+        cleaned_context = self._prepare_case_context(case_context)
+        user_content = (
+            f"Patient Case Context:\n{cleaned_context}\n\n"
+            f"Claim: {claim}\nCounterargument: {counterargument}"
+            if cleaned_context
+            else f"Claim: {claim}\nCounterargument: {counterargument}"
+        )
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": COUNTERARGUMENT_VALIDATION_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Claim: {claim}\nCounterargument: {counterargument}",
-            },
+            {"role": "user", "content": user_content},
         ]
         response = await self._llm.generate_structured(messages, _ValidationScore)
         validation = ArgumentValidation(
@@ -232,10 +269,15 @@ class CritEngine:
         )
         return validation, response.usage
 
-    async def evaluate_with_usage(self, document: str) -> tuple[CritBreakdown, TokenUsage]:
+    async def evaluate_with_usage(
+        self,
+        document: str,
+        case_context: str = "",
+    ) -> tuple[CritBreakdown, TokenUsage]:
         """Run the full async CRIT pipeline and return both breakdown and aggregated usage."""
         started_at = time.perf_counter()
         prepared_doc = self._prepare_document(document)
+        prepared_context = self._prepare_case_context(case_context)
 
         claim, claim_usage = await self.extract_claim(prepared_doc)
         logger.debug("CRIT extracted claim: %s", claim)
@@ -243,13 +285,19 @@ class CritEngine:
         (supporting_reasons, sup_find_usage), (counterarguments, ctr_find_usage) = (
             await asyncio.gather(
                 self.find_supporting_reasons(claim, prepared_doc),
-                self.find_counterarguments(claim),
+                self.find_counterarguments(claim, case_context=prepared_context),
             )
         )
 
         validation_results = await asyncio.gather(
-            *(self.validate_supporting_reason(reason, claim) for reason in supporting_reasons),
-            *(self.validate_counterargument(counter, claim) for counter in counterarguments),
+            *(
+                self.validate_supporting_reason(reason, claim, case_context=prepared_context)
+                for reason in supporting_reasons
+            ),
+            *(
+                self.validate_counterargument(counter, claim, case_context=prepared_context)
+                for counter in counterarguments
+            ),
         )
 
         num_supporting = len(supporting_reasons)
@@ -293,7 +341,7 @@ class CritEngine:
         )
         return breakdown, total_usage
 
-    async def evaluate(self, document: str) -> CritBreakdown:
+    async def evaluate(self, document: str, case_context: str = "") -> CritBreakdown:
         """Run the full async CRIT pipeline and return a validated CritBreakdown."""
-        breakdown, _ = await self.evaluate_with_usage(document)
+        breakdown, _ = await self.evaluate_with_usage(document, case_context=case_context)
         return breakdown

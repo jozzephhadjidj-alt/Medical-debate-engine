@@ -122,11 +122,17 @@ class MedicalRetriever:
         self.collection_name = collection_name or settings.chroma_collection_name
         self._embedding_model = embedding_model or settings.embedding_model
         self._embedding_function = embedding_function
+        self._client: Any | None = None
 
     def _get_embedder(self) -> EmbeddingCallable:
         if self._embedding_function is None:
             self._embedding_function = LocalSentenceTransformerEmbedder(self._embedding_model)
         return self._embedding_function
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            self._client = chromadb.PersistentClient(path=str(self.persist_dir))
+        return self._client
 
     def _open_collection(self) -> Any:
         if (
@@ -139,7 +145,7 @@ class MedicalRetriever:
                 f"Run `{INGEST_COMMAND}` to build the medical knowledge base."
             )
 
-        client = chromadb.PersistentClient(path=str(self.persist_dir))
+        client = self._get_client()
         try:
             collection = client.get_collection(
                 name=self.collection_name,
@@ -158,6 +164,11 @@ class MedicalRetriever:
             )
 
         return collection
+
+    def check_health(self) -> int:
+        """Verify the persistent knowledge base is populated and return the indexed chunk count."""
+        collection = self._open_collection()
+        return int(collection.count())
 
     def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
         """Retrieve the top-k most relevant medical chunks for a clinical query."""

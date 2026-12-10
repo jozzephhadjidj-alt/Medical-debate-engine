@@ -85,7 +85,10 @@ class DoctorTurn(_MdtBaseModel):
     )
     conceded_diagnoses: list[str] = Field(
         default_factory=list,
-        description="Diagnoses explicitly ruled out or dropped during this round.",
+        description=(
+            "Diagnoses dropped or ruled out ONLY from YOUR OWN previous active differential "
+            "during this round; never list your opponent's diagnoses here."
+        ),
     )
 
 

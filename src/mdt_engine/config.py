@@ -37,6 +37,11 @@ class Settings(BaseSettings):
 
     default_contentiousness: int = Field(default=90, ge=0, le=100)
 
+    max_concurrent_llm_calls: int = Field(default=3, ge=1)
+    llm_max_attempts: int = Field(default=8, ge=1)
+    llm_retry_initial_seconds: float = Field(default=1.5, ge=0.0)
+    llm_retry_max_seconds: float = Field(default=30.0, ge=0.0)
+
     langfuse_public_key: str = ""
     langfuse_secret_key: SecretStr = SecretStr("")
 

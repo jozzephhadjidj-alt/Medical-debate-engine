@@ -25,6 +25,7 @@ from mdt_engine import (
     TokenUsage,
     compute_debate_balance_ratio,
 )
+from mdt_engine.graph import _build_crit_evaluation_document
 from mdt_engine.schemas import ArgumentValidation
 
 T = TypeVar("T", bound=BaseModel)
@@ -175,15 +176,21 @@ class _StubCritEngine:
         self._delay_seconds = delay_seconds
         self._tokens_per_call = tokens_per_call
         self.documents: list[str] = []
+        self.case_contexts: list[str] = []
         self._active = 0
         self.max_concurrent = 0
         self._primary_idx = 0
         self._alt_idx = 0
 
-    async def evaluate_with_usage(self, document: str) -> tuple[CritBreakdown, TokenUsage]:
+    async def evaluate_with_usage(
+        self,
+        document: str,
+        case_context: str = "",
+    ) -> tuple[CritBreakdown, TokenUsage]:
         self._active += 1
         self.max_concurrent = max(self.max_concurrent, self._active)
         self.documents.append(document)
+        self.case_contexts.append(case_context)
         try:
             if self._delay_seconds > 0:
                 await asyncio.sleep(self._delay_seconds)
@@ -491,6 +498,12 @@ class TestHitlRoutingAndPersistence:
             assert steer_msg in call["user"]
             assert lab_evidence in call["user"]
 
+        # CRIT received case_context with symptoms and confirmed Attending Chart data
+        for ctx in crit.case_contexts[-2:]:
+            assert "62yo with acute cough, fever 38.6C" in ctx
+            assert steer_msg in ctx
+            assert lab_evidence in ctx
+
         # Verify directive entries in structured discussion
         directive_entries = [
             entry for entry in snap3.discussion if entry.entry_type == "attending_directive"
@@ -603,6 +616,41 @@ class TestNonInteractiveAndEdgeCases:
 
         with pytest.raises(ValueError, match="No MDT session found"):
             await engine.get_session_state("does-not-exist")
+
+    def test_crit_document_places_attending_chart_immediately_after_symptoms(self) -> None:
+        turn = _make_doctor_turn(
+            summary="SIBO remains the leading diagnosis.",
+            reasoning="Detailed clinical reasoning. " * 200,
+            differential=["SIBO"],
+        )
+        doc = _build_crit_evaluation_document(
+            symptoms="Postprandial bloating and sulfur flatus",
+            doctor_label="Dr. Primary",
+            turn=turn,
+            clinical_evidence_log=["Age 26, normal CBC and CRP, no weight loss"],
+        )
+
+        symptoms_idx = doc.index("Patient Symptoms:")
+        chart_idx = doc.index("Confirmed Attending Chart Data:")
+        summary_idx = doc.index("Dr. Primary's Summary:")
+        reasoning_idx = doc.index("Dr. Primary's Clinical Reasoning:")
+        assert symptoms_idx < chart_idx < summary_idx < reasoning_idx
+
+    async def test_conceded_diagnoses_prompt_and_schema_exclude_opponent_diagnoses(self) -> None:
+        field_desc = DoctorTurn.model_fields["conceded_diagnoses"].description or ""
+        assert "YOUR OWN" in field_desc
+        assert "opponent" in field_desc.lower()
+
+        llm = _StubLLMClient()
+        crit = _StubCritEngine()
+        engine = MDTDebateEngine(llm_client=llm, crit_engine=crit, retriever=None)
+        await engine.start_session("Postprandial bloating", thread_id="case-conceded-clarity")
+
+        turn_calls = [c for c in llm.calls if c["response_model"] is DoctorTurn]
+        assert len(turn_calls) == 2
+        for call in turn_calls:
+            assert "YOUR OWN" in call["user"]
+            assert "NEVER list your opponent's diagnoses" in call["user"]
 
     def test_graph_module_has_no_print_sleep_or_regex(self) -> None:
         graph_path = Path(__file__).resolve().parents[1] / "src" / "mdt_engine" / "graph.py"

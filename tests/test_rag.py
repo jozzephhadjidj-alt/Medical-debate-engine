@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import chromadb
 import pytest
@@ -163,6 +164,50 @@ class TestPersistentRAG:
         with pytest.raises(ValueError, match="top_k"):
             retriever.retrieve("fever", top_k=0)
 
+    def test_check_health_and_lazy_client_caching(self, tmp_path: Path) -> None:
+        ingest_mod = _load_ingest_module()
+        db_dir = tmp_path / "cached_chroma_db"
+        collection_name = "cached_medical_kb"
+
+        ingest_mod.ingest_records(
+            SAMPLE_RECORDS,
+            persist_dir=db_dir,
+            collection_name=collection_name,
+            embedding_function=fake_embedder,
+            limit=3,
+        )
+        SharedSystemClient.clear_system_cache()
+
+        embedder_calls = 0
+
+        def counting_embedder(texts: Sequence[str]) -> list[list[float]]:
+            nonlocal embedder_calls
+            embedder_calls += 1
+            return fake_embedder(texts)
+
+        real_persistent_client = chromadb.PersistentClient
+        with patch(
+            "mdt_engine.rag.chromadb.PersistentClient",
+            side_effect=real_persistent_client,
+        ) as client_ctor:
+            retriever = MedicalRetriever(
+                persist_dir=db_dir,
+                collection_name=collection_name,
+                embedding_function=counting_embedder,
+            )
+            assert client_ctor.call_count == 0
+
+            assert retriever.check_health() == 3
+            assert embedder_calls == 0
+            assert client_ctor.call_count == 1
+
+            results_1 = retriever.retrieve("bacterial meningitis fever", top_k=2)
+            results_2 = retriever.retrieve("bronchial asthma wheezing", top_k=2)
+            assert len(results_1) == 2
+            assert len(results_2) == 2
+            assert retriever.check_health() == 3
+            assert client_ctor.call_count == 1
+
 
 class TestKnowledgeBaseErrors:
     def test_missing_directory_raises_clear_error(self, tmp_path: Path) -> None:
@@ -188,6 +233,14 @@ class TestKnowledgeBaseErrors:
                 embedding_function=fake_embedder,
             )
 
+        retriever = MedicalRetriever(
+            persist_dir=db_dir,
+            collection_name="medical_knowledge_base",
+            embedding_function=fake_embedder,
+        )
+        with pytest.raises(KnowledgeBaseNotFoundError, match=re.escape(INGEST_COMMAND)):
+            retriever.check_health()
+
     def test_empty_collection_raises_clear_error(self, tmp_path: Path) -> None:
         db_dir = tmp_path / "empty_collection_db"
         client = chromadb.PersistentClient(path=str(db_dir))
@@ -200,6 +253,14 @@ class TestKnowledgeBaseErrors:
                 collection_name="medical_knowledge_base",
                 embedding_function=fake_embedder,
             )
+
+        retriever = MedicalRetriever(
+            persist_dir=db_dir,
+            collection_name="medical_knowledge_base",
+            embedding_function=fake_embedder,
+        )
+        with pytest.raises(KnowledgeBaseNotFoundError, match=re.escape(INGEST_COMMAND)):
+            retriever.check_health()
 
 
 class TestCitationFormatting:

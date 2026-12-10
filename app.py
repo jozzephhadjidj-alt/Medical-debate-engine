@@ -157,16 +157,15 @@ def check_knowledge_base_status(retriever: MedicalRetriever | None) -> tuple[boo
     if retriever is None:
         return True, "RAG retriever is disabled."
 
-    open_collection = getattr(retriever, "_open_collection", None)
-    if not callable(open_collection):
+    check_health = getattr(retriever, "check_health", None)
+    if not callable(check_health):
         return True, "Knowledge base connected."
 
     try:
-        collection = open_collection()
+        count = int(check_health())
     except KnowledgeBaseNotFoundError as exc:
         return False, str(exc)
 
-    count = int(collection.count())
     return True, f"Knowledge base ready ({count:,} indexed passages)."
 
 
@@ -273,13 +272,7 @@ def get_engine_runtime() -> EngineRuntime:
 
     async def _build_engine() -> MDTDebateEngine:
         settings = get_settings()
-        llm = mdt_llm.LLMClient(
-            settings=settings,
-            max_attempts=8,
-            retry_initial_seconds=2.0,
-            retry_max_seconds=30.0,
-            retry_jitter_seconds=2.0,
-        )
+        llm = mdt_llm.LLMClient(settings=settings)
         return mdt_graph.MDTDebateEngine(llm_client=llm, settings=settings)
 
     engine = runner.run(_build_engine())

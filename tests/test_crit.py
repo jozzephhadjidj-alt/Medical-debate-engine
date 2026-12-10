@@ -12,6 +12,8 @@ from pydantic import BaseModel
 
 from mdt_engine.crit import (
     COUNTERARGUMENT_VALIDATION_SYSTEM_PROMPT,
+    COUNTERARGUMENTS_SYSTEM_PROMPT,
+    MAX_DOCUMENT_CHARS,
     SUPPORTING_VALIDATION_SYSTEM_PROMPT,
     CritEngine,
     _ExtractedClaim,
@@ -283,7 +285,60 @@ class TestCritEngine:
 
         assert not hasattr(engine, "visited_claims")
         sig = inspect.signature(engine.evaluate)
-        assert set(sig.parameters) == {"document"}
+        assert set(sig.parameters) == {"document", "case_context"}
+        assert sig.parameters["case_context"].default == ""
 
         with pytest.raises(ValueError, match="empty"):
             await engine.evaluate("   \n\t  ")
+
+    async def test_case_context_forwarded_to_counterargument_and_validation_prompts(self) -> None:
+        assert MAX_DOCUMENT_CHARS == 8000
+        assert "confirmed" in COUNTERARGUMENTS_SYSTEM_PROMPT.lower()
+        assert "confirmed" in SUPPORTING_VALIDATION_SYSTEM_PROMPT.lower()
+        assert "confirmed" in COUNTERARGUMENT_VALIDATION_SYSTEM_PROMPT.lower()
+
+        async def handler(messages: list[dict[str, Any]], model: type[BaseModel]) -> BaseModel:
+            user_text = messages[1]["content"]
+            if model is _ExtractedClaim:
+                return _ExtractedClaim(claim="Chronic mesenteric ischemia explains postprandial pain.")
+            if model is _ReasonList:
+                if "Document:" in user_text:
+                    return _ReasonList(reasons=["Postprandial abdominal discomfort after meals."])
+                return _ReasonList(reasons=["Patient is 26 years old with normal CBC and CRP."])
+            if model is _ValidationScore:
+                return _ValidationScore(
+                    gamma=7,
+                    theta=8,
+                    justification="Evaluated directly against confirmed patient chart.",
+                )
+            raise AssertionError(f"Unexpected schema: {model}")
+
+        stub = _StubLLMClient(handler)
+        engine = CritEngine(stub)  # type: ignore[arg-type]
+        case_context = (
+            "Patient Symptoms:\nPostprandial bloating and sulfur flatus\n\n"
+            "Confirmed Attending Chart Data:\n- Age 26, normal CBC, normal CRP, no weight loss"
+        )
+
+        breakdown = await engine.evaluate(
+            "Patient Symptoms:\nPostprandial bloating\n\nDr. Alternative's Summary:\nConsider CMI.",
+            case_context=case_context,
+        )
+
+        assert isinstance(breakdown, CritBreakdown)
+        counter_gen_calls = [
+            msgs
+            for msgs, schema in stub.calls
+            if schema is _ReasonList and "Document:" not in msgs[1]["content"]
+        ]
+        validation_calls = [
+            msgs for msgs, schema in stub.calls if schema is _ValidationScore
+        ]
+        assert len(counter_gen_calls) == 1
+        assert len(validation_calls) == 2
+
+        for msgs in [*counter_gen_calls, *validation_calls]:
+            user_prompt = msgs[1]["content"]
+            assert "Patient Case Context:" in user_prompt
+            assert "Age 26, normal CBC, normal CRP, no weight loss" in user_prompt
+            assert "Postprandial bloating and sulfur flatus" in user_prompt

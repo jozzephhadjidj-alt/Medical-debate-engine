@@ -277,19 +277,13 @@ class _FakeRetriever:
     def __init__(self, *, missing: bool = False, count: int = 42) -> None:
         self._missing = missing
         self._count = count
+        self.health_checks = 0
 
-    def _open_collection(self) -> Any:
+    def check_health(self) -> int:
+        self.health_checks += 1
         if self._missing:
             raise KnowledgeBaseNotFoundError()
-
-        class _Collection:
-            def __init__(self, count: int) -> None:
-                self._count = count
-
-            def count(self) -> int:
-                return self._count
-
-        return _Collection(self._count)
+        return self._count
 
 
 class _FakeMDTDebateEngine:
@@ -384,6 +378,37 @@ def test_check_knowledge_base_status_missing_directory(tmp_path: Path) -> None:
     ok, message = ui_app.check_knowledge_base_status(retriever)
     assert not ok
     assert INGEST_COMMAND in message
+
+
+def test_check_knowledge_base_status_uses_public_check_health() -> None:
+    healthy = _FakeRetriever(missing=False, count=128)
+    ok, message = ui_app.check_knowledge_base_status(healthy)
+    assert ok
+    assert healthy.health_checks == 1
+    assert "128" in message
+
+    missing = _FakeRetriever(missing=True)
+    ok_missing, err_msg = ui_app.check_knowledge_base_status(missing)
+    assert not ok_missing
+    assert missing.health_checks == 1
+    assert INGEST_COMMAND in err_msg
+
+
+def test_get_engine_runtime_uses_default_llm_client_settings() -> None:
+    st.cache_resource.clear()
+    fake_engine = _FakeMDTDebateEngine(missing_kb=False)
+    with (
+        patch("mdt_engine.llm_client.LLMClient") as llm_cls,
+        patch("mdt_engine.graph.MDTDebateEngine", return_value=fake_engine),
+    ):
+        runtime = ui_app.get_engine_runtime()
+        try:
+            llm_cls.assert_called_once()
+            _, kwargs = llm_cls.call_args
+            assert set(kwargs) == {"settings"}
+        finally:
+            runtime.runner.close()
+    st.cache_resource.clear()
 
 
 def test_check_knowledge_base_status_disabled_retriever() -> None:
