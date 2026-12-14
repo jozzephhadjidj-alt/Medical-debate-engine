@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Modular Multidisciplinary Team (MDT) medical debate engine with structured outputs and CRIT scoring"
 readme = "README.md"
 authors = [
-    { name = "youcef", email = "youcef@youcef.youcef" }
+    { name = "youcef", email = "jozzephhadjidj@gmail.com" }
 ]
 requires-python = ">=3.11"
 dependencies = [
